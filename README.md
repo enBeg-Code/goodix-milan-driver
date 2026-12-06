@@ -2,9 +2,9 @@
 
 *[Italiano](README.it.md)*
 
-Linux driver for the **Goodix GXFP3200** SPI fingerprint sensor (Goodix "Milan F" family,
-chip ID `0x2202xx`) found in the **ASUSPRO P5440FA / ExpertBook P5440** laptops, which so
-far only worked on Windows.
+Linux driver for the **Goodix GXFP3200** SPI fingerprint sensor (Goodix "Milan" family:
+chip ID `0x2202xx` 108 × 88 on **ASUSPRO P5440FA / ExpertBook P5440**, and chip ID `0x2208xx`
+176 × 54 on **ASUS ZenBook Flip S UX370UAR / Q325UAR**), which so far only worked on Windows.
 
 It is a [libfprint](https://fprint.freedesktop.org/) driver, loaded as a TOD module by the
 libfprint shipped with Ubuntu, so the standard stack works unchanged: `fprintd`, GNOME
@@ -21,9 +21,14 @@ Check whether your laptop has the sensor:
 ls /sys/bus/spi/devices/ | grep GXFP3200
 ```
 
-If `spi-GXFP3200:00` is listed, the driver should work. The driver checks the chip ID at
-startup and only accepts `0x2202xx` (108 x 88 pixel sensor). Other Goodix Milan chips are
-documented in [docs/PROTOCOL.md](docs/PROTOCOL.md) but untested.
+If `spi-GXFP3200:00` is listed, the driver should work. At startup it detects the chip ID
+and selects the matching profile automatically:
+
+- `0x2202xx` (Milan F, 108 × 88 pixels — tested on ASUSPRO P5440FA)
+- `0x2208xx` (Milan Type 2, 176 × 54 pixels — tested on ASUS ZenBook Flip S UX370UAR / Q325UAR,
+  including hardware GPIO reset on `INT344B` / `GPP_F10` and 32-byte OTP `0x005C` calibration)
+
+Other Goodix Milan chips are documented in [docs/PROTOCOL.md](docs/PROTOCOL.md) but untested.
 
 ## Install (Ubuntu / Debian)
 
@@ -67,8 +72,9 @@ Enrolled prints stay in `/var/lib/fprint` until removed with `fprintd-delete <us
 - **Protocol**: plain register reads/writes over SPI; an image is captured with a short
   command sequence and read from a FIFO in 4 KiB chunks (so the default `spidev` buffer
   size is enough). Full description in [docs/PROTOCOL.md](docs/PROTOCOL.md).
-- **Images**: 108 x 88 pixels, 12 bit; the finger is the difference between a frame and an
-  empty-sensor background, refreshed whenever the sensor is free.
+- **Images**: 108 × 88 pixels (`0x2202xx`) or 176 × 54 pixels (`0x2208xx`), 12 bit; the finger
+  is the difference between a frame and an empty-sensor background, refreshed whenever the
+  sensor is free.
 - **Matching**: the sensor is too small for libfprint's minutiae matcher (NBIS finds 1-2
   minutiae per image), so the driver has its own matcher (`src/gm-match.c`, plain C):
   ORB-like keypoints with RANSAC geometric verification. A template is 12 images; a
@@ -135,6 +141,10 @@ The reverse engineering, the protocol analysis and most of the code were done wi
 of **[Claude](https://www.anthropic.com/claude)**, an AI assistant made by Anthropic, working
 interactively with enBeg. This is stated openly so that users and reviewers know how the
 project was made; as with any code, please review it before trusting it.
+
+Support for **Chip ID `0x2208xx` (176 × 54)** and the **ASUS ZenBook Flip S UX370UAR** was
+contributed by **Filippo** (`filippobrundia`), with ACPI/protocol analysis and driver changes
+assisted by **Antigravity** (Google DeepMind).
 
 ## Support
 

@@ -2,9 +2,9 @@
 
 *[English](README.md)*
 
-Driver Linux per il lettore di impronte SPI **Goodix GXFP3200** (famiglia Goodix "Milan F",
-ID chip `0x2202xx`) montato sui portatili **ASUSPRO P5440FA / ExpertBook P5440**, che finora
-funzionava solo su Windows.
+Driver Linux per il lettore di impronte SPI **Goodix GXFP3200** (famiglia Goodix "Milan":
+ID chip `0x2202xx` 108 × 88 su **ASUSPRO P5440FA / ExpertBook P5440**, e ID chip `0x2208xx`
+176 × 54 su **ASUS ZenBook Flip S UX370UAR / Q325UAR**), che finora funzionava solo su Windows.
 
 È un driver per [libfprint](https://fprint.freedesktop.org/), caricato come modulo TOD dalla
 libfprint di Ubuntu: tutto il resto funziona senza modifiche, cioè `fprintd`, le Impostazioni
@@ -22,9 +22,14 @@ Per sapere se il tuo portatile ha questo sensore:
 ls /sys/bus/spi/devices/ | grep GXFP3200
 ```
 
-Se compare `spi-GXFP3200:00`, il driver dovrebbe funzionare. All'avvio il driver controlla
-l'ID del chip e accetta solo `0x2202xx` (sensore da 108 x 88 pixel). Gli altri chip Milan
-sono descritti in [docs/PROTOCOL.md](docs/PROTOCOL.md) ma non sono stati provati.
+Se compare `spi-GXFP3200:00`, il driver dovrebbe funzionare. All'avvio rileva l'ID del chip
+e seleziona automaticamente il profilo corretto:
+
+- `0x2202xx` (Milan F, 108 × 88 pixel — provato su ASUSPRO P5440FA)
+- `0x2208xx` (Milan Type 2, 176 × 54 pixel — provato su ASUS ZenBook Flip S UX370UAR / Q325UAR,
+  con reset hardware GPIO su `INT344B` / `GPP_F10` e calibrazione OTP a 32 byte per `0x005C`)
+
+Gli altri chip Milan sono descritti in [docs/PROTOCOL.md](docs/PROTOCOL.md) ma non sono stati provati.
 
 ## Installazione (Ubuntu / Debian)
 
@@ -68,8 +73,9 @@ Le impronte registrate restano in `/var/lib/fprint` finché non le cancelli con
 - **Protocollo**: semplici letture e scritture di registri via SPI; un'immagine si acquisisce
   con una breve sequenza di comandi e si legge da una coda a blocchi di 4 KiB, quindi basta
   il buffer predefinito di `spidev`. Descrizione completa in [docs/PROTOCOL.md](docs/PROTOCOL.md).
-- **Immagini**: 108 x 88 pixel a 12 bit; il dito si ottiene come differenza tra un frame e
-  un'immagine di riferimento del sensore vuoto, aggiornata ogni volta che il sensore è libero.
+- **Immagini**: 108 × 88 pixel (`0x2202xx`) oppure 176 × 54 pixel (`0x2208xx`) a 12 bit; il
+  dito si ottiene come differenza tra un frame e un'immagine di riferimento del sensore vuoto,
+  aggiornata ogni volta che il sensore è libero.
 - **Riconoscimento**: il sensore è troppo piccolo per il riconoscimento a minuzie di libfprint
   (NBIS trova 1-2 minuzie per immagine), quindi il driver ne ha uno proprio
   (`src/gm-match.c`, in C puro): punti caratteristici di tipo ORB con verifica geometrica
@@ -139,6 +145,10 @@ realizzati con l'aiuto di **[Claude](https://www.anthropic.com/claude)**, un ass
 intelligenza artificiale sviluppato da Anthropic, lavorando in modo interattivo con enBeg.
 Lo dichiariamo apertamente perché chi usa o esamina il progetto sappia come è stato fatto;
 come per qualsiasi codice, rivedilo prima di fidarti.
+
+Il supporto al **Chip ID `0x2208xx` (176 × 54)** e all'**ASUS ZenBook Flip S UX370UAR** è
+stato contribuito da **Filippo** (`filippobrundia`), con analisi ACPI/protocollo e modifiche
+al driver assistite da **Antigravity** (Google DeepMind).
 
 ## Sostieni il progetto
 

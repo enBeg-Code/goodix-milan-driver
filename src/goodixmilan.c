@@ -1,23 +1,27 @@
 /*
- * Goodix Milan F (GXFP3200) SPI fingerprint sensor driver for libfprint
+ * Goodix Milan (GXFP3200) SPI fingerprint sensor driver for libfprint
  *
- * Found in ASUSPRO P5440FA laptops (ACPI \_SB.PCI0.SPI0.FPRT, HID GXFP3200).
- * 108x88 pixel, 12 bit, match-on-host. Protocol reverse engineered from the
- * ASUS Windows UMDF driver (gfspi.dll 1.0.20.800):
+ * Supports:
+ *   - Chip ID 0x2202xx (Milan F, 108x88 px, e.g. ASUSPRO P5440FA / ExpertBook P5440)
+ *   - Chip ID 0x2208xx (Milan Type 2, 176x54 px, e.g. ASUS ZenBook Flip S UX370UAR / Q325UAR)
+ *
+ * 12-bit, match-on-host. Protocol reverse engineered from the ASUS Windows UMDF
+ * driver (gfspi.dll):
  *
  *   read(addr, n):     CS[F0 aH aL]   CS[F1 | read n]
  *   write16(addr, v):  CS[F0 aH aL 00 01 vH vL]
  *   cmd(c):            CS[c]             C0 = idle, C2 = start image capture
  *
  *   Capture: C0, clear IRQ (0x124), mode registers, C2, 0x54 = 0x0110,
- *   poll IRQ status 0x126 for bit 0x08, clear, read 14260 bytes from the
- *   0xAAAA FIFO (readable in chunks): 6 bytes -> 4 pixels, CRC-32/MPEG-2.
+ *   poll IRQ status 0x126 for bit 0x08, clear, read frame from the 0xAAAA FIFO
+ *   (in 4 KiB chunks) and verify CRC-32/MPEG-2.
  *
  * The sensor is too small for NBIS minutiae matching, so matching is done by
  * gm-match.c (ORB-like keypoints + RANSAC).
  *
  * Copyright (C) 2026 enBeg
  * Developed with the assistance of Claude (Anthropic), see README.md.
+ * Chip ID 0x2208xx / UX370UAR support added by filippobrundia (assisted by Antigravity).
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -31,46 +35,97 @@
 #include "gm-match.h"
 
 #include <errno.h>
+#include <linux/gpio.h>
 #include <linux/spi/spidev.h>
 #include <sys/ioctl.h>
 #include <fcntl.h>
 #include <math.h>
 #include <unistd.h>
 
-#define GM_W               108
-#define GM_H               88
-#define GM_PREP_W          (GM_W - 4)
-#define GM_PREP_H          (GM_H - 4)
-#define GM_PREP_SIZE       (GM_PREP_W * GM_PREP_H)
-#define GM_RAWLEN          0x37B4
 #define GM_FIFO_CHUNK      4092           /* fits spidev default bufsiz */
-#define GM_CHIP_ID         0x2202
+
+#define GM_GPIO_LABEL      "INT344B"
+#define GM_GPIO_RESET_LINE 130            /* GPP_F10 from UX370UAR ACPI _CRS */
 
 #define GM_REG_IRQ_CLEAR   0x0124
 #define GM_REG_IRQ_STATUS  0x0126
 #define GM_IRQ_IMAGE       0x0008
 
+/* Finger presence thresholds:
+ *   0x2202xx uses gm_ridge_energy(); 0x2208xx uses background MAD diff_quality(). */
 #define GM_RIDGE_PRESENT   40.0f
 #define GM_RIDGE_ABSENT    35.0f
-#define GM_QUALITY_MIN     300.0f
+#define GM_DIFF_ABSENT     30.0f
+#define GM_DIFF_PRESENT    70.0f
+
 #define GM_MATCH_THRESHOLD 12
 #define GM_ENROLL_STAGES   12
 
-static const guint16 gm_mode_capture[][2] = {
+typedef enum {
+  GM_CHIP_2202,   /* Milan F, 108x88 */
+  GM_CHIP_2208,   /* Milan Type 2, 176x54 */
+} GmChipType;
+
+typedef struct
+{
+  guint16    chip_id;
+  GmChipType type;
+  int        w;
+  int        h;
+  gsize      rawlen;
+  float      quality_min;
+  guint      settle_us;
+} GmChipProfile;
+
+static const GmChipProfile gm_profiles[] = {
+  { 0x2202, GM_CHIP_2202, 108, 88, 0x37B4, 300.0f, 250000 },
+  { 0x2208, GM_CHIP_2208, 176, 54, 0x4624,  80.0f, 200000 },
+};
+
+static const guint16 gm_mode_capture_2202[][2] = {
   { 0x005C, 0x0080 }, { 0x0120, 0x0408 }, { 0x0052, 0x0008 }, { 0x0050, 0x0501 },
+};
+
+static const guint16 gm_mode2_init_2208[][2] = {
+  { 0x00BA, 0x8001 }, { 0x00CA, 0x0000 },
+  { 0x0084, 0xC6C8 }, { 0x0086, 0xC6CE }, { 0x0088, 0xC7BF }, { 0x008A, 0xCFC3 },
+  { 0x008C, 0xC8C8 }, { 0x008E, 0xC9C9 }, { 0x0090, 0xBFBF }, { 0x0092, 0xC2C2 },
+  { 0x0094, 0xC000 }, { 0x0096, 0xC200 }, { 0x0098, 0x0000 }, { 0x009A, 0x0000 },
+  { 0x00D2, 0x0000 }, { 0x00D4, 0x0000 }, { 0x00D6, 0x0000 }, { 0x00D8, 0x0000 },
+  { 0x0050, 0x0501 }, { 0x00D0, 0x0000 }, { 0x0070, 0x0000 },
+  { 0x0072, 0x0000 }, { 0x0074, 0x0000 },
+  { 0x0026, 0x1200 }, { 0x0012, 0x0403 }, { 0x0020, 0x4010 },
+};
+
+static const guint16 gm_mode5_capture_2208[][2] = {
+  { 0x012A, 0x0008 }, { 0x0052, 0x0008 }, { 0x0054, 0x0100 },
+  { 0x0066, 0x0200 }, { 0x007C, 0x4401 }, { 0x0228, 0x0000 },
+  { 0x0070, 0x0000 }, { 0x0072, 0x0000 }, { 0x0074, 0x0000 },
 };
 
 struct _FpiDeviceGoodixMilan
 {
-  FpDevice   parent;
+  FpDevice             parent;
 
-  int        fd;
-  float     *bg;                /* empty sensor frame, GM_W x GM_H */
-  GPtrArray *enroll_imgs;       /* GBytes, prepared GM_PREP_W x GM_PREP_H */
+  int                  fd;
+  const GmChipProfile *profile;
+  guint16              reg5c;
+  float               *bg;            /* empty sensor frame, w x h */
+  GPtrArray           *enroll_imgs;   /* GBytes, prepared (w-4) x (h-4) */
 };
 
 G_DECLARE_FINAL_TYPE (FpiDeviceGoodixMilan, fpi_device_goodixmilan, FPI, DEVICE_GOODIXMILAN, FpDevice);
 G_DEFINE_TYPE (FpiDeviceGoodixMilan, fpi_device_goodixmilan, FP_TYPE_DEVICE);
+
+static inline int gm_w (const FpiDeviceGoodixMilan *self) { return self->profile->w; }
+static inline int gm_h (const FpiDeviceGoodixMilan *self) { return self->profile->h; }
+static inline int gm_pixels (const FpiDeviceGoodixMilan *self) { return self->profile->w * self->profile->h; }
+static inline int gm_prep_w (const FpiDeviceGoodixMilan *self) { return self->profile->w - 4; }
+static inline int gm_prep_h (const FpiDeviceGoodixMilan *self) { return self->profile->h - 4; }
+static inline gsize gm_prep_size (const FpiDeviceGoodixMilan *self)
+{
+  return (gsize) gm_prep_w (self) * (gsize) gm_prep_h (self);
+}
 
 /* ======================================================================== SPI */
 
@@ -161,11 +216,14 @@ gm_crc32_mpeg2 (const guint8 *d, gsize n)
   return c;
 }
 
-/* Capture one raw frame. Runs in a worker thread. Returns GM_W x GM_H floats. */
+/* Capture one raw frame. Runs in a worker thread. Returns w x h floats. */
 static float *
 gm_capture_frame_once (FpiDeviceGoodixMilan *self, GError **error)
 {
-  g_autofree guint8 *raw = g_malloc (GM_RAWLEN);
+  const gsize rawlen = self->profile->rawlen;
+  const int w = gm_w (self), h = gm_h (self);
+  const gboolean is_2208 = self->profile->type == GM_CHIP_2208;
+  g_autofree guint8 *raw = g_malloc (rawlen);
   const guint8 f1 = 0xF1;
   guint16 st = 0, seed_hi, seed_lo;
   gint64 t0;
@@ -174,19 +232,30 @@ gm_capture_frame_once (FpiDeviceGoodixMilan *self, GError **error)
 
   if (!gm_cmd (self, 0xC0, error))
     return NULL;
-  g_usleep (1000);
+  g_usleep (is_2208 ? 2000 : 1000);
   if (!gm_read16 (self, GM_REG_IRQ_STATUS, &st, error))
     return NULL;
   if (st && !gm_write16 (self, GM_REG_IRQ_CLEAR, st, error))
     return NULL;
   if (!gm_write16 (self, GM_REG_IRQ_CLEAR, 0x00FF, error))
     return NULL;
-  for (guint i = 0; i < G_N_ELEMENTS (gm_mode_capture); i++)
-    if (!gm_write16 (self, gm_mode_capture[i][0], gm_mode_capture[i][1], error))
-      return NULL;
+  if (is_2208)
+    {
+      if (!gm_write16 (self, 0x005C, self->reg5c ? self->reg5c : 0x0080, error))
+        return NULL;
+      for (guint i = 0; i < G_N_ELEMENTS (gm_mode5_capture_2208); i++)
+        if (!gm_write16 (self, gm_mode5_capture_2208[i][0], gm_mode5_capture_2208[i][1], error))
+          return NULL;
+    }
+  else
+    {
+      for (guint i = 0; i < G_N_ELEMENTS (gm_mode_capture_2202); i++)
+        if (!gm_write16 (self, gm_mode_capture_2202[i][0], gm_mode_capture_2202[i][1], error))
+          return NULL;
+    }
   if (!gm_cmd (self, 0xC2, error))
     return NULL;
-  g_usleep (1000);
+  g_usleep (is_2208 ? 2000 : 1000);
   if (!gm_write16 (self, 0x0054, 0x0110, error))
     return NULL;
 
@@ -212,17 +281,17 @@ gm_capture_frame_once (FpiDeviceGoodixMilan *self, GError **error)
   /* the 0xAAAA FIFO can be drained in chunks after a single address write */
   if (!gm_set_addr (self, 0xAAAA, error))
     return NULL;
-  for (gsize off = 0; off < GM_RAWLEN; off += GM_FIFO_CHUNK)
-    if (!gm_xfer (self, &f1, 1, raw + off, MIN (GM_FIFO_CHUNK, GM_RAWLEN - off), error))
+  for (gsize off = 0; off < rawlen; off += GM_FIFO_CHUNK)
+    if (!gm_xfer (self, &f1, 1, raw + off, MIN (GM_FIFO_CHUNK, rawlen - off), error))
       return NULL;
 
   if (!gm_read16 (self, 0x0074, &seed_hi, error) || !gm_read16 (self, 0x0072, &seed_lo, error))
     return NULL;
   gm_cmd (self, 0xC0, NULL);
 
-  crc = gm_crc32_mpeg2 (raw, GM_RAWLEN - 4);
-  if (raw[GM_RAWLEN - 4] != ((crc >> 8) & 0xFF) || raw[GM_RAWLEN - 3] != (crc & 0xFF) ||
-      raw[GM_RAWLEN - 2] != (crc >> 24) || raw[GM_RAWLEN - 1] != ((crc >> 16) & 0xFF))
+  crc = gm_crc32_mpeg2 (raw, rawlen - 4);
+  if (raw[rawlen - 4] != ((crc >> 8) & 0xFF) || raw[rawlen - 3] != (crc & 0xFF) ||
+      raw[rawlen - 2] != (crc >> 24) || raw[rawlen - 1] != ((crc >> 16) & 0xFF))
     {
       g_set_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO, "Frame CRC mismatch");
       return NULL;
@@ -235,15 +304,46 @@ gm_capture_frame_once (FpiDeviceGoodixMilan *self, GError **error)
       return NULL;
     }
 
-  /* 12 bit unpacking: 6 bytes -> 4 pixels */
-  frame = g_new (float, GM_W * GM_H);
-  for (int i = 0, p = 0; p < GM_W * GM_H; i += 6, p += 4)
+  frame = g_new (float, w * h);
+  if (is_2208)
     {
-      const guint8 *b = raw + i;
-      frame[p + 0] = b[1] + ((b[0] & 0x0F) << 8);
-      frame[p + 1] = (b[3] << 4) + (b[0] >> 4);
-      frame[p + 2] = b[2] + ((b[5] & 0x0F) << 8);
-      frame[p + 3] = (b[4] << 4) + (b[5] >> 4);
+      /* 12-bit Milan Type 2 (0x2208) unpacking:
+       * 176 raw rows x 102 bytes -> first 82 bytes -> 54 pixels/row (13x6B + 4B),
+       * transposed into w (176) x h (54). */
+      for (int r = 0; r < w; r++)
+        {
+          const guint8 *rb = raw + r * 102;
+          int off = 0;
+          for (int p = 0; p < h; p += 4)
+            {
+              if (p == h - 2)
+                {
+                  frame[(p + 0) * w + r] = rb[off + 1] + ((rb[off + 0] & 0x0F) << 8);
+                  frame[(p + 1) * w + r] = (rb[off + 3] << 4) + (rb[off + 0] >> 4);
+                  off += 4;
+                }
+              else
+                {
+                  frame[(p + 0) * w + r] = rb[off + 1] + ((rb[off + 0] & 0x0F) << 8);
+                  frame[(p + 1) * w + r] = (rb[off + 3] << 4) + (rb[off + 0] >> 4);
+                  frame[(p + 2) * w + r] = rb[off + 2] + ((rb[off + 5] & 0x0F) << 8);
+                  frame[(p + 3) * w + r] = (rb[off + 4] << 4) + (rb[off + 5] >> 4);
+                  off += 6;
+                }
+            }
+        }
+    }
+  else
+    {
+      /* 12-bit Milan F (0x2202) unpacking: 6 bytes -> 4 pixels */
+      for (int i = 0, p = 0; p < w * h; i += 6, p += 4)
+        {
+          const guint8 *b = raw + i;
+          frame[p + 0] = b[1] + ((b[0] & 0x0F) << 8);
+          frame[p + 1] = (b[3] << 4) + (b[0] >> 4);
+          frame[p + 2] = b[2] + ((b[5] & 0x0F) << 8);
+          frame[p + 3] = (b[4] << 4) + (b[5] >> 4);
+        }
     }
   return frame;
 }
@@ -292,27 +392,29 @@ scan_job_free (ScanJob *job)
 static void
 update_background (FpiDeviceGoodixMilan *self, const float *a, const float *b)
 {
+  const int npix = gm_pixels (self);
+
   if (!self->bg)
     {
-      self->bg = g_new (float, GM_W * GM_H);
-      for (int i = 0; i < GM_W * GM_H; i++)
+      self->bg = g_new (float, npix);
+      for (int i = 0; i < npix; i++)
         self->bg[i] = 0.5f * (a[i] + b[i]);
     }
   else
     {
-      for (int i = 0; i < GM_W * GM_H; i++)
+      for (int i = 0; i < npix; i++)
         self->bg[i] = 0.7f * self->bg[i] + 0.15f * (a[i] + b[i]);
     }
 }
 
 static float
-diff_quality (const float *bg, const float *f)
+diff_quality (const float *bg, const float *f, int npix)
 {
   double s = 0;
 
-  for (int i = 0; i < GM_W * GM_H; i++)
+  for (int i = 0; i < npix; i++)
     s += fabsf (bg[i] - f[i]);
-  return (float) (s / (GM_W * GM_H));
+  return (float) (s / npix);
 }
 
 static void
@@ -320,6 +422,8 @@ scan_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *can
 {
   FpiDeviceGoodixMilan *self = source;
   ScanJob *job = task_data;
+  const int w = gm_w (self), h = gm_h (self), npix = gm_pixels (self);
+  const gboolean is_2208 = self->profile->type == GM_CHIP_2208;
   g_autofree float *prev_empty = NULL;
   int hits = 0, calm = 0;
   GError *error = NULL;
@@ -327,13 +431,34 @@ scan_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *can
   while (!g_cancellable_set_error_if_cancelled (cancellable, &error))
     {
       g_autofree float *f = gm_capture_frame (self, &error);
-      float r;
+      gboolean absent, present;
 
       if (!f)
         break;
-      r = gm_ridge_energy (f, GM_W, GM_H);
 
-      if (r < GM_RIDGE_ABSENT)
+      if (is_2208)
+        {
+          if (!self->bg)
+            {
+              if (prev_empty && diff_quality (prev_empty, f, npix) < 25.0f)
+                update_background (self, prev_empty, f);
+              g_free (prev_empty);
+              prev_empty = g_steal_pointer (&f);
+              g_usleep (30000);
+              continue;
+            }
+          float q = diff_quality (self->bg, f, npix);
+          absent = q < GM_DIFF_ABSENT;
+          present = q > GM_DIFF_PRESENT;
+        }
+      else
+        {
+          float r = gm_ridge_energy (f, w, h);
+          absent = r < GM_RIDGE_ABSENT;
+          present = r > GM_RIDGE_PRESENT && self->bg != NULL;
+        }
+
+      if (absent)
         {
           hits = 0;
           if (prev_empty)
@@ -350,36 +475,36 @@ scan_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *can
         }
       calm = 0;
 
-      if (job->mode == SCAN_WAIT_FINGER && r > GM_RIDGE_PRESENT && self->bg && ++hits >= 2)
+      if (job->mode == SCAN_WAIT_FINGER && present && ++hits >= 2)
         {
           g_autofree float *best = NULL;
-          g_autofree float *diff = g_new (float, GM_W * GM_H);
+          g_autofree float *diff = g_new (float, npix);
           float best_q = -1;
 
-          g_usleep (250000);      /* let the finger settle */
+          g_usleep (self->profile->settle_us);      /* let the finger settle */
           for (int k = 0; k < 2; k++)
             {
               g_autofree float *c = gm_capture_frame (self, &error);
-              float q;
+              float cq;
               if (!c)
                 {
                   g_task_return_error (task, error);
                   return;
                 }
-              q = diff_quality (self->bg, c);
-              if (q > best_q)
+              cq = diff_quality (self->bg, c, npix);
+              if (cq > best_q)
                 {
-                  best_q = q;
+                  best_q = cq;
                   g_free (best);
                   best = g_steal_pointer (&c);
                 }
             }
-          for (int i = 0; i < GM_W * GM_H; i++)
+          for (int i = 0; i < npix; i++)
             diff[i] = self->bg[i] - best[i];
           job->quality = best_q;
-          job->prepared = g_malloc (GM_PREP_SIZE);
-          gm_prepare (diff, GM_W, GM_H, job->prepared);
-          fp_dbg ("Finger captured, quality %.0f", best_q);
+          job->prepared = g_malloc (gm_prep_size (self));
+          gm_prepare (diff, w, h, job->prepared);
+          fp_dbg ("Finger captured, quality %.1f", best_q);
           g_task_return_boolean (task, TRUE);
           return;
         }
@@ -457,7 +582,7 @@ variant_to_features (GVariant *v, GmFeatures *f)
 
 /* Builds the print data, extracting the features (slow: call from a worker thread). */
 static GVariant *
-build_print_data (GPtrArray *imgs)
+build_print_data (GPtrArray *imgs, int prep_w, int prep_h)
 {
   g_autoptr(GByteArray) all = g_byte_array_new ();
   GVariantBuilder feats;
@@ -470,11 +595,12 @@ build_print_data (GPtrArray *imgs)
       GmFeatures f;
 
       g_byte_array_append (all, d, n);
-      gm_extract (d, GM_PREP_W, GM_PREP_H, &f);
+      gm_extract (d, prep_w, prep_h, &f);
       g_variant_builder_add_value (&feats, features_to_variant (&f));
       gm_features_clear (&f);
     }
-  return g_variant_new (GM_PRINT_FORMAT, (guint32) GM_ALGO_VERSION, GM_PREP_W, GM_PREP_H,
+  return g_variant_new (GM_PRINT_FORMAT, (guint32) GM_ALGO_VERSION,
+                        (guint16) prep_w, (guint16) prep_h,
                         g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE, all->data, all->len, 1),
                         g_variant_builder_end (&feats));
 }
@@ -497,43 +623,46 @@ print_data_clear (PrintData *pd)
 }
 
 static gboolean
-print_data_load (FpPrint *print, PrintData *pd)
+print_data_load (FpPrint *print, int prep_w, int prep_h, PrintData *pd)
 {
   guint32 algo;
   guint16 w, h;
   gsize len;
+  const gsize prep_size = (gsize) prep_w * (gsize) prep_h;
 
   memset (pd, 0, sizeof (*pd));
   g_object_get (print, "fpi-data", &pd->holder, NULL);
   if (!pd->holder || !g_variant_check_format_string (pd->holder, GM_PRINT_FORMAT, FALSE))
     return FALSE;
   g_variant_get (pd->holder, GM_PRINT_FORMAT, &algo, &w, &h, &pd->images, &pd->features);
-  if (w != GM_PREP_W || h != GM_PREP_H)
+  if (w != prep_w || h != prep_h)
     return FALSE;
   pd->img_data = g_variant_get_fixed_array (pd->images, &len, 1);
-  pd->n = len / GM_PREP_SIZE;
+  pd->n = len / prep_size;
   if (algo != GM_ALGO_VERSION || g_variant_n_children (pd->features) != pd->n)
     g_clear_pointer (&pd->features, g_variant_unref);
   return TRUE;
 }
 
 static void
-print_data_features (PrintData *pd, gsize i, GmFeatures *f)
+print_data_features (PrintData *pd, int prep_w, int prep_h, gsize i, GmFeatures *f)
 {
+  const gsize prep_size = (gsize) prep_w * (gsize) prep_h;
+
   if (pd->features)
     {
       g_autoptr(GVariant) v = g_variant_get_child_value (pd->features, i);
       if (variant_to_features (v, f))
         return;
     }
-  gm_extract (pd->img_data + i * GM_PREP_SIZE, GM_PREP_W, GM_PREP_H, f);
+  gm_extract (pd->img_data + i * prep_size, prep_w, prep_h, f);
 }
 
 /* ======================================================================== matching (worker thread) */
 
 typedef struct
 {
-  guint8    *probe;            /* GM_PREP_SIZE */
+  guint8    *probe;            /* prep_w * prep_h */
   GPtrArray *prints;           /* FpPrint, candidates */
   gint       best_index;
   gint       best_score;
@@ -550,11 +679,13 @@ match_job_free (MatchJob *job)
 static void
 match_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *cancellable)
 {
+  FpiDeviceGoodixMilan *self = source;
   MatchJob *job = task_data;
+  const int prep_w = gm_prep_w (self), prep_h = gm_prep_h (self);
   GmFeatures probe;
   gint64 t0 = g_get_monotonic_time ();
 
-  gm_extract (job->probe, GM_PREP_W, GM_PREP_H, &probe);
+  gm_extract (job->probe, prep_w, prep_h, &probe);
   job->best_index = -1;
   job->best_score = 0;
 
@@ -562,7 +693,7 @@ match_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *ca
     {
       PrintData pd;
 
-      if (!print_data_load (g_ptr_array_index (job->prints, p), &pd))
+      if (!print_data_load (g_ptr_array_index (job->prints, p), prep_w, prep_h, &pd))
         {
           fp_warn ("Ignoring print %u with unknown data format", p);
           print_data_clear (&pd);
@@ -573,7 +704,7 @@ match_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *ca
           GmFeatures t;
           int s;
 
-          print_data_features (&pd, i, &t);
+          print_data_features (&pd, prep_w, prep_h, i, &t);
           s = gm_match (&probe, &t);
           gm_features_clear (&t);
           if (s > job->best_score)
@@ -597,7 +728,10 @@ static void enroll_lift_done (GObject *src, GAsyncResult *res, gpointer user_dat
 static void
 enroll_finalize_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *cancellable)
 {
-  g_task_return_pointer (task, g_variant_ref_sink (build_print_data (task_data)),
+  FpiDeviceGoodixMilan *self = source;
+
+  g_task_return_pointer (task,
+                         g_variant_ref_sink (build_print_data (task_data, gm_prep_w (self), gm_prep_h (self))),
                          (GDestroyNotify) g_variant_unref);
 }
 
@@ -631,14 +765,14 @@ enroll_finger_done (GObject *src, GAsyncResult *res, gpointer user_data)
     }
   fpi_device_report_finger_status (dev, FP_FINGER_STATUS_PRESENT);
 
-  if (job->quality < GM_QUALITY_MIN)
+  if (job->quality < self->profile->quality_min)
     {
       fpi_device_enroll_progress (dev, self->enroll_imgs->len, NULL,
                                   fpi_device_retry_new (FP_DEVICE_RETRY_CENTER_FINGER));
     }
   else
     {
-      g_ptr_array_add (self->enroll_imgs, g_bytes_new (job->prepared, GM_PREP_SIZE));
+      g_ptr_array_add (self->enroll_imgs, g_bytes_new (job->prepared, gm_prep_size (self)));
       fpi_device_enroll_progress (dev, self->enroll_imgs->len, NULL, NULL);
     }
 
@@ -730,7 +864,7 @@ match_finger_done (GObject *src, GAsyncResult *res, gpointer user_data)
     }
   fpi_device_report_finger_status (dev, FP_FINGER_STATUS_PRESENT);
 
-  if (scan->quality < GM_QUALITY_MIN)
+  if (scan->quality < self->profile->quality_min)
     {
       error = fpi_device_retry_new (FP_DEVICE_RETRY_CENTER_FINGER);
       if (fpi_device_get_current_action (dev) == FPI_DEVICE_ACTION_VERIFY)
@@ -786,6 +920,61 @@ gm_verify_identify (FpDevice *dev)
 
 /* ======================================================================== open / close */
 
+static gboolean
+gm_gpio_reset (void)
+{
+  int chip = -1;
+
+  for (int n = 0; n < 8; n++)
+    {
+      struct gpiochip_info info = { 0 };
+      g_autofree gchar *p = g_strdup_printf ("/dev/gpiochip%d", n);
+      int fd = open (p, O_RDWR | O_CLOEXEC);
+      if (fd < 0)
+        continue;
+      if (ioctl (fd, GPIO_GET_CHIPINFO_IOCTL, &info) == 0 &&
+          g_str_has_prefix (info.label, GM_GPIO_LABEL) &&
+          info.lines > GM_GPIO_RESET_LINE)
+        {
+          chip = fd;
+          break;
+        }
+      close (fd);
+    }
+  if (chip < 0)
+    chip = open ("/dev/gpiochip0", O_RDWR | O_CLOEXEC);
+  if (chip < 0)
+    {
+      fp_warn ("Cannot open /dev/gpiochip* for reset: %s", g_strerror (errno));
+      return FALSE;
+    }
+
+  struct gpio_v2_line_request req = { 0 };
+  struct gpio_v2_line_values val = { 0 };
+  req.num_lines = 1;
+  req.offsets[0] = GM_GPIO_RESET_LINE;
+  req.config.flags = GPIO_V2_LINE_FLAG_OUTPUT;
+  g_strlcpy (req.consumer, "goodixmilan", sizeof (req.consumer));
+  if (ioctl (chip, GPIO_V2_GET_LINE_IOCTL, &req) < 0 || req.fd < 0)
+    {
+      fp_warn ("Cannot claim reset GPIO line %d: %s", GM_GPIO_RESET_LINE, g_strerror (errno));
+      close (chip);
+      return FALSE;
+    }
+
+  val.mask = 1;
+  val.bits = 0;
+  ioctl (req.fd, GPIO_V2_LINE_SET_VALUES_IOCTL, &val);
+  g_usleep (15000);
+  val.bits = 1;
+  ioctl (req.fd, GPIO_V2_LINE_SET_VALUES_IOCTL, &val);
+  g_usleep (120000);
+
+  close (req.fd);
+  close (chip);
+  return TRUE;
+}
+
 static void
 gm_open (FpDevice *dev)
 {
@@ -803,20 +992,97 @@ gm_open (FpDevice *dev)
     }
   if (!gm_read_chip_id (self, &id, &error))
     goto fail;
+
+  /* Some laptops (e.g. ASUS UX370UAR) boot with the sensor reset GPIO held LOW,
+   * causing chip ID reads to return 0x00000000 until pulsed HIGH. */
+  gboolean did_reset = FALSE;
+  if (id == 0x00000000 || id == 0xFFFFFFFF)
+    {
+      fp_dbg ("Chip ID 0x%08x; pulsing hardware reset GPIO", id);
+      did_reset = gm_gpio_reset ();
+      if (did_reset && !gm_read_chip_id (self, &id, &error))
+        goto fail;
+    }
+
+  self->profile = NULL;
+  for (guint i = 0; i < G_N_ELEMENTS (gm_profiles); i++)
+    {
+      if ((id >> 8) == gm_profiles[i].chip_id)
+        {
+          self->profile = &gm_profiles[i];
+          break;
+        }
+    }
   fp_dbg ("Chip ID 0x%08x", id);
-  if (id >> 8 != GM_CHIP_ID)
+  if (!self->profile)
     {
       error = fpi_device_error_new_msg (FP_DEVICE_ERROR_NOT_SUPPORTED, "Unknown chip ID 0x%08x", id);
       goto fail;
     }
-  if (!gm_cmd (self, 0xC0, &error))
-    goto fail;
+
+  if (self->profile->type == GM_CHIP_2208)
+    {
+      guint8 otp[32] = { 0 };
+      gboolean otp_ok = TRUE;
+
+      /* 0x2208 OTP read and mode2 init require a clean post-reset state */
+      if (!did_reset)
+        gm_gpio_reset ();
+
+      /* Enable sequence after hardware reset */
+      if (!gm_write16 (self, 0x0124, 0x0D00, &error) ||
+          !gm_write16 (self, 0x0204, 0x0000, &error) ||
+          !gm_cmd (self, 0xC0, &error))
+        goto fail;
+      g_usleep (15000);
+
+      /* Read 32-byte factory calibration OTP for 0x005C */
+      self->reg5c = 0x0080;
+      for (guint i = 0; i < 32 && otp_ok; i++)
+        {
+          guint16 v = 0;
+          otp_ok = gm_write16 (self, 0x0102, 0x0020, &error) &&
+                   gm_write16 (self, 0x0104, i >> 2, &error) &&
+                   gm_write16 (self, 0x0102, 0x0021, &error) &&
+                   gm_write16 (self, 0x0102, 0x0020, &error) &&
+                   gm_write16 (self, 0x0104, (i & 3) << 8, &error) &&
+                   gm_write16 (self, 0x0102, 0x0022, &error) &&
+                   gm_write16 (self, 0x0102, 0x0020, &error) &&
+                   gm_read16 (self, 0x0106, &v, &error);
+          otp[i] = v & 0xFF;
+        }
+      if (!otp_ok)
+        goto fail;
+      if (otp[0x16] != 0 && (guint8) (otp[0x16] + otp[0x17]) == 0xFF)
+        self->reg5c = ((otp[0x16] >> 4) + 1) * 0x10;
+      fp_dbg ("Goodix Milan 0x2208 OTP 0x005C = 0x%04x", self->reg5c);
+
+      /* Write Milan Type 2 (0x2208) initialization registers */
+      for (guint i = 0; i < G_N_ELEMENTS (gm_mode2_init_2208); i++)
+        if (!gm_write16 (self, gm_mode2_init_2208[i][0], gm_mode2_init_2208[i][1], &error))
+          goto fail;
+
+      /* Warm up sensor with 2 discarded frames */
+      for (int k = 0; k < 2; k++)
+        {
+          g_autofree float *warm = gm_capture_frame (self, &error);
+          if (!warm)
+            goto fail;
+        }
+    }
+  else
+    {
+      if (!gm_cmd (self, 0xC0, &error))
+        goto fail;
+    }
+
   fpi_device_open_complete (dev, NULL);
   return;
 
 fail:
   close (self->fd);
   self->fd = -1;
+  self->profile = NULL;
   fpi_device_open_complete (dev, error);
 }
 
@@ -831,6 +1097,8 @@ gm_close (FpDevice *dev)
       close (self->fd);
       self->fd = -1;
     }
+  self->profile = NULL;
+  self->reg5c = 0;
   g_clear_pointer (&self->bg, g_free);
   g_clear_pointer (&self->enroll_imgs, g_ptr_array_unref);
   fpi_device_close_complete (dev, NULL);
