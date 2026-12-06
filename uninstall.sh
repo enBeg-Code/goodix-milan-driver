@@ -15,5 +15,6 @@ udevadm control --reload
 D=/sys/bus/spi/devices/spi-GXFP3200:00
 if [ -e "$D/driver" ]; then echo spi-GXFP3200:00 > "$D/driver/unbind"; fi
 if [ -e "$D/driver_override" ]; then echo > "$D/driver_override"; fi
+systemctl daemon-reload
 systemctl restart fprintd.service || true
 echo "goodixmilan driver removed."

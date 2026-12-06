@@ -36,6 +36,7 @@ for _ in $(seq 30); do ls "$D/spidev" >/dev/null 2>&1 && break; sleep 0.1; done
 ls "$D/spidev" >/dev/null 2>&1 || { echo "spidev was not bound to the sensor"; exit 1; }
 
 echo "== 4/5 restart fprintd"
+systemctl daemon-reload
 systemctl restart fprintd.service
 sleep 1
 if ! fprintd-list root 2>&1 | grep -q "Goodix Milan F"; then
@@ -54,5 +55,5 @@ else
 fi
 
 echo
-echo "Done. Enroll a finger with:  fprintd-enroll -f right-index-finger"
-echo "or from GNOME Settings > Users > Fingerprint Login."
+echo "Done. Enroll a finger with:  sudo fprintd-enroll -f right-index-finger <your-user>"
+echo "Verify with:                 fprintd-verify"
