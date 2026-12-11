@@ -1,7 +1,7 @@
 # goodix-milan-driver: libfprint TOD module for the Goodix GXFP3200 SPI fingerprint sensor
 
 CC       ?= gcc
-CFLAGS   ?= -O2 -g
+CFLAGS   ?= -O3 -fno-math-errno -fno-trapping-math -g
 PKGS      = libfprint-2-tod-1 glib-2.0 gobject-2.0 gio-2.0 gmodule-2.0
 TARGET    = libfprint-2-tod-goodixmilan.so
 TOD_DIR  ?= $(shell pkg-config --variable=tod_driversdir libfprint-2-tod-1)
