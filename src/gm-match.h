@@ -37,6 +37,11 @@ int   gm_extract (const uint8_t *img, int w, int h, GmFeatures *out);
 /* Number of geometrically consistent correspondences between two feature sets. */
 int   gm_match (const GmFeatures *a, const GmFeatures *b);
 
+/* Same threshold decision as gm_match() (gm_match_threshold(a, b, t) >= t iff
+ * gm_match(a, b) >= t), stopping early once score >= t or skipping RANSAC when
+ * fewer than t putative matches exist. Pass threshold <= 0 for the exact score. */
+int   gm_match_threshold (const GmFeatures *a, const GmFeatures *b, int threshold);
+
 void  gm_features_clear (GmFeatures *f);
 
 /* Ridge energy of a raw frame: ~31 with an empty sensor, >50 with a finger. */

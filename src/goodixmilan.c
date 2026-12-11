@@ -56,6 +56,9 @@
 #define GM_MATCH_THRESHOLD 12
 #define GM_ENROLL_STAGES   12
 
+#define GM_SPI_SPEED_FAST  8000000u
+#define GM_SPI_SPEED_SAFE  4000000u
+
 static const guint16 gm_mode_capture[][2] = {
   { 0x005C, 0x0080 }, { 0x0120, 0x0408 }, { 0x0052, 0x0008 }, { 0x0050, 0x0501 },
 };
@@ -65,9 +68,14 @@ struct _FpiDeviceGoodixMilan
   FpDevice   parent;
 
   int        fd;
+  guint32    spi_speed;
   float     *bg;                /* empty sensor frame, GM_W x GM_H */
   GPtrArray *enroll_imgs;       /* GBytes, prepared GM_PREP_W x GM_PREP_H */
 };
+
+/* Sticky negotiated SPI clock across open/close (8 -> 4 MHz -> kernel default). */
+static GMutex  gm_speed_lock;
+static guint32 gm_negotiated_spi_speed = GM_SPI_SPEED_FAST;
 
 G_DECLARE_FINAL_TYPE (FpiDeviceGoodixMilan, fpi_device_goodixmilan, FPI, DEVICE_GOODIXMILAN, FpDevice);
 G_DEFINE_TYPE (FpiDeviceGoodixMilan, fpi_device_goodixmilan, FP_TYPE_DEVICE);
@@ -82,8 +90,8 @@ gm_xfer (FpiDeviceGoodixMilan *self, const guint8 *wr, gsize wlen,
    * directly (fpi_spi_transfer_submit_sync() would spawn yet another thread).
    * Write and read share one message so that CS stays asserted in between. */
   struct spi_ioc_transfer x[2] = {
-    { .tx_buf = (guintptr) wr, .len = wlen, .bits_per_word = 8 },
-    { .rx_buf = (guintptr) rd, .len = rlen, .bits_per_word = 8 },
+    { .tx_buf = (guintptr) wr, .len = wlen, .speed_hz = self->spi_speed, .bits_per_word = 8 },
+    { .rx_buf = (guintptr) rd, .len = rlen, .speed_hz = self->spi_speed, .bits_per_word = 8 },
   };
 
   if (ioctl (self->fd, SPI_IOC_MESSAGE (rlen ? 2 : 1), x) < 0)
@@ -204,7 +212,7 @@ gm_capture_frame_once (FpiDeviceGoodixMilan *self, GError **error)
                        "Image capture timed out (status 0x%04x)", st);
           return NULL;
         }
-      g_usleep (2000);
+      g_usleep (1000);
     }
   if (!gm_write16 (self, GM_REG_IRQ_CLEAR, st, error))
     return NULL;
@@ -264,6 +272,17 @@ gm_capture_frame (FpiDeviceGoodixMilan *self, GError **error)
           return NULL;
         }
       fp_dbg ("Retrying capture: %s", local->message);
+      if (self->spi_speed > GM_SPI_SPEED_SAFE)
+        {
+          guint32 fallback = GM_SPI_SPEED_SAFE;
+          fp_dbg ("Stepping SPI speed down to %u Hz", fallback);
+          self->spi_speed = fallback;
+          ioctl (self->fd, SPI_IOC_WR_MAX_SPEED_HZ, &fallback);
+          g_mutex_lock (&gm_speed_lock);
+          if (fallback < gm_negotiated_spi_speed)
+            gm_negotiated_spi_speed = fallback;
+          g_mutex_unlock (&gm_speed_lock);
+        }
       g_usleep (20000);
     }
 }
@@ -278,6 +297,7 @@ typedef enum {
 typedef struct
 {
   ScanMode mode;
+  gboolean fast;               /* TRUE for verify/identify, FALSE for enroll */
   float    quality;
   guint8  *prepared;           /* GM_PREP_SIZE, only for SCAN_WAIT_FINGER */
 } ScanJob;
@@ -290,18 +310,17 @@ scan_job_free (ScanJob *job)
 }
 
 static void
-update_background (FpiDeviceGoodixMilan *self, const float *a, const float *b)
+update_background (FpiDeviceGoodixMilan *self, const float *f)
 {
   if (!self->bg)
     {
       self->bg = g_new (float, GM_W * GM_H);
-      for (int i = 0; i < GM_W * GM_H; i++)
-        self->bg[i] = 0.5f * (a[i] + b[i]);
+      memcpy (self->bg, f, sizeof (float) * GM_W * GM_H);
     }
   else
     {
       for (int i = 0; i < GM_W * GM_H; i++)
-        self->bg[i] = 0.7f * self->bg[i] + 0.15f * (a[i] + b[i]);
+        self->bg[i] = 0.7f * self->bg[i] + 0.3f * f[i];
     }
 }
 
@@ -320,8 +339,6 @@ scan_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *can
 {
   FpiDeviceGoodixMilan *self = source;
   ScanJob *job = task_data;
-  g_autofree float *prev_empty = NULL;
-  int hits = 0, calm = 0;
   GError *error = NULL;
 
   while (!g_cancellable_set_error_if_cancelled (cancellable, &error))
@@ -335,43 +352,76 @@ scan_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *can
 
       if (r < GM_RIDGE_ABSENT)
         {
-          hits = 0;
-          if (prev_empty)
-            update_background (self, prev_empty, f);
-          g_free (prev_empty);
-          prev_empty = g_steal_pointer (&f);
-          if (job->mode == SCAN_WAIT_LIFT && ++calm >= 2)
+          update_background (self, f);
+          if (job->mode == SCAN_WAIT_LIFT)
             {
               g_task_return_boolean (task, TRUE);
               return;
             }
-          g_usleep (50000);
+          g_usleep (12000);
           continue;
         }
-      calm = 0;
 
-      if (job->mode == SCAN_WAIT_FINGER && r > GM_RIDGE_PRESENT && self->bg && ++hits >= 2)
+      if (job->mode == SCAN_WAIT_FINGER && r > GM_RIDGE_PRESENT && self->bg)
         {
           g_autofree float *best = NULL;
           g_autofree float *diff = g_new (float, GM_W * GM_H);
           float best_q = -1;
 
-          g_usleep (250000);      /* let the finger settle */
-          for (int k = 0; k < 2; k++)
+          if (job->fast)
             {
-              g_autofree float *c = gm_capture_frame (self, &error);
-              float q;
-              if (!c)
+              /* Fast adaptive settle for verify/identify */
+              g_usleep (45000);
+              if (g_cancellable_set_error_if_cancelled (cancellable, &error))
+                break;
+              best = gm_capture_frame (self, &error);
+              if (!best)
                 {
                   g_task_return_error (task, error);
                   return;
                 }
-              q = diff_quality (self->bg, c);
-              if (q > best_q)
+              best_q = diff_quality (self->bg, best);
+              if (best_q < GM_QUALITY_MIN && !g_cancellable_is_cancelled (cancellable))
                 {
-                  best_q = q;
-                  g_free (best);
-                  best = g_steal_pointer (&c);
+                  g_autofree float *c = NULL;
+                  g_usleep (40000);
+                  if (g_cancellable_set_error_if_cancelled (cancellable, &error))
+                    break;
+                  c = gm_capture_frame (self, &error);
+                  if (!c)
+                    {
+                      g_task_return_error (task, error);
+                      return;
+                    }
+                  float q = diff_quality (self->bg, c);
+                  if (q > best_q)
+                    {
+                      best_q = q;
+                      g_free (best);
+                      best = g_steal_pointer (&c);
+                    }
+                }
+            }
+          else
+            {
+              /* Conservative settle for crisp enrollment templates */
+              g_usleep (120000);
+              for (int k = 0; k < 2; k++)
+                {
+                  g_autofree float *c = gm_capture_frame (self, &error);
+                  float q;
+                  if (!c)
+                    {
+                      g_task_return_error (task, error);
+                      return;
+                    }
+                  q = diff_quality (self->bg, c);
+                  if (q > best_q)
+                    {
+                      best_q = q;
+                      g_free (best);
+                      best = g_steal_pointer (&c);
+                    }
                 }
             }
           for (int i = 0; i < GM_W * GM_H; i++)
@@ -379,22 +429,23 @@ scan_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *can
           job->quality = best_q;
           job->prepared = g_malloc (GM_PREP_SIZE);
           gm_prepare (diff, GM_W, GM_H, job->prepared);
-          fp_dbg ("Finger captured, quality %.0f", best_q);
+          fp_dbg ("Finger captured, quality %.0f (fast=%d)", best_q, job->fast);
           g_task_return_boolean (task, TRUE);
           return;
         }
-      g_usleep (30000);
+      g_usleep (12000);
     }
   g_task_return_error (task, error);
 }
 
 static void
-start_scan (FpiDeviceGoodixMilan *self, ScanMode mode, GAsyncReadyCallback cb)
+start_scan (FpiDeviceGoodixMilan *self, ScanMode mode, gboolean fast, GAsyncReadyCallback cb)
 {
   g_autoptr(GTask) task = g_task_new (self, fpi_device_get_cancellable (FP_DEVICE (self)), cb, NULL);
   ScanJob *job = g_new0 (ScanJob, 1);
 
   job->mode = mode;
+  job->fast = fast;
   g_task_set_task_data (task, job, (GDestroyNotify) scan_job_free);
   if (mode == SCAN_WAIT_FINGER)
     fpi_device_report_finger_status (FP_DEVICE (self), FP_FINGER_STATUS_NEEDED);
@@ -552,6 +603,7 @@ match_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *ca
 {
   MatchJob *job = task_data;
   GmFeatures probe;
+  GError *error = NULL;
   gint64 t0 = g_get_monotonic_time ();
 
   gm_extract (job->probe, GM_PREP_W, GM_PREP_H, &probe);
@@ -568,23 +620,32 @@ match_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *ca
           print_data_clear (&pd);
           continue;
         }
-      for (gsize i = 0; i < pd.n; i++)
+      for (gsize i = 0; i < pd.n && !g_cancellable_is_cancelled (cancellable); i++)
         {
           GmFeatures t;
           int s;
 
           print_data_features (&pd, i, &t);
-          s = gm_match (&probe, &t);
+          s = gm_match_threshold (&probe, &t, GM_MATCH_THRESHOLD);
           gm_features_clear (&t);
           if (s > job->best_score)
             {
               job->best_score = s;
               job->best_index = p;
             }
+          if (job->best_score >= GM_MATCH_THRESHOLD)
+            break;
         }
       print_data_clear (&pd);
+      if (job->best_score >= GM_MATCH_THRESHOLD)
+        break;
     }
   gm_features_clear (&probe);
+  if (g_cancellable_set_error_if_cancelled (cancellable, &error))
+    {
+      g_task_return_error (task, error);
+      return;
+    }
   fp_dbg ("Best match score %d (threshold %d), %" G_GINT64_FORMAT " ms",
           job->best_score, GM_MATCH_THRESHOLD, (g_get_monotonic_time () - t0) / 1000);
   g_task_return_boolean (task, TRUE);
@@ -650,7 +711,7 @@ enroll_finger_done (GObject *src, GAsyncResult *res, gpointer user_data)
       g_task_run_in_thread (task, enroll_finalize_thread);
       return;
     }
-  start_scan (self, SCAN_WAIT_LIFT, enroll_lift_done);
+  start_scan (self, SCAN_WAIT_LIFT, FALSE, enroll_lift_done);
 }
 
 static void
@@ -666,7 +727,7 @@ enroll_lift_done (GObject *src, GAsyncResult *res, gpointer user_data)
       return;
     }
   fpi_device_report_finger_status (FP_DEVICE (self), FP_FINGER_STATUS_NONE);
-  start_scan (self, SCAN_WAIT_FINGER, enroll_finger_done);
+  start_scan (self, SCAN_WAIT_FINGER, FALSE, enroll_finger_done);
 }
 
 static void
@@ -676,7 +737,7 @@ gm_enroll (FpDevice *dev)
 
   g_clear_pointer (&self->enroll_imgs, g_ptr_array_unref);
   self->enroll_imgs = g_ptr_array_new_with_free_func ((GDestroyNotify) g_bytes_unref);
-  start_scan (self, SCAN_WAIT_LIFT, enroll_lift_done);
+  start_scan (self, SCAN_WAIT_LIFT, FALSE, enroll_lift_done);
 }
 
 /* ======================================================================== verify / identify */
@@ -774,14 +835,14 @@ match_lift_done (GObject *src, GAsyncResult *res, gpointer user_data)
       return;
     }
   fpi_device_report_finger_status (FP_DEVICE (self), FP_FINGER_STATUS_NONE);
-  start_scan (self, SCAN_WAIT_FINGER, match_finger_done);
+  start_scan (self, SCAN_WAIT_FINGER, TRUE, match_finger_done);
 }
 
 static void
 gm_verify_identify (FpDevice *dev)
 {
   /* a finger still resting from a previous attempt must be lifted first */
-  start_scan (FPI_DEVICE_GOODIXMILAN (dev), SCAN_WAIT_LIFT, match_lift_done);
+  start_scan (FPI_DEVICE_GOODIXMILAN (dev), SCAN_WAIT_LIFT, TRUE, match_lift_done);
 }
 
 /* ======================================================================== open / close */
@@ -791,8 +852,9 @@ gm_open (FpDevice *dev)
 {
   FpiDeviceGoodixMilan *self = FPI_DEVICE_GOODIXMILAN (dev);
   const char *path = fpi_device_get_udev_data (dev, FPI_DEVICE_UDEV_SUBTYPE_SPIDEV);
+  static const guint32 speeds[] = { GM_SPI_SPEED_FAST, GM_SPI_SPEED_SAFE, 0 };
   GError *error = NULL;
-  guint32 id = 0;
+  guint32 id = 0, max_speed;
 
   self->fd = open (path, O_RDWR | O_CLOEXEC);
   if (self->fd < 0)
@@ -801,13 +863,40 @@ gm_open (FpDevice *dev)
                                                   "Cannot open %s: %s", path, g_strerror (errno)));
       return;
     }
-  if (!gm_read_chip_id (self, &id, &error))
+
+  /* Negotiate SPI clock starting from the sticky upper bound (8 -> 4 MHz -> kernel default). */
+  g_mutex_lock (&gm_speed_lock);
+  max_speed = gm_negotiated_spi_speed;
+  g_mutex_unlock (&gm_speed_lock);
+
+  for (guint i = 0; i < G_N_ELEMENTS (speeds); i++)
+    {
+      if (speeds[i] > max_speed)
+        continue;
+      g_clear_error (&error);
+      self->spi_speed = speeds[i];
+      if (self->spi_speed > 0 && ioctl (self->fd, SPI_IOC_WR_MAX_SPEED_HZ, &self->spi_speed) < 0)
+        {
+          fp_dbg ("SPI_IOC_WR_MAX_SPEED_HZ (%u Hz) failed: %s", speeds[i], g_strerror (errno));
+          continue;
+        }
+      if (gm_read_chip_id (self, &id, &error) && id >> 8 == GM_CHIP_ID)
+        break;
+    }
+  if (error)
     goto fail;
-  fp_dbg ("Chip ID 0x%08x", id);
+  fp_dbg ("Chip ID 0x%08x at %u Hz", id, self->spi_speed);
   if (id >> 8 != GM_CHIP_ID)
     {
       error = fpi_device_error_new_msg (FP_DEVICE_ERROR_NOT_SUPPORTED, "Unknown chip ID 0x%08x", id);
       goto fail;
+    }
+  if (self->spi_speed < max_speed)
+    {
+      g_mutex_lock (&gm_speed_lock);
+      if (self->spi_speed < gm_negotiated_spi_speed)
+        gm_negotiated_spi_speed = self->spi_speed;
+      g_mutex_unlock (&gm_speed_lock);
     }
   if (!gm_cmd (self, 0xC0, &error))
     goto fail;

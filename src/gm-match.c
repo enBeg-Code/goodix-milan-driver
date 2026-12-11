@@ -423,7 +423,7 @@ gm_extract (const uint8_t *img8, int w0, int h0, GmFeatures *out)
 
 /* ------------------------------------------------------------------ matching */
 
-static inline int
+static inline __attribute__((always_inline)) int
 hamming (const uint8_t *a, const uint8_t *b)
 {
   int d = 0;
@@ -438,8 +438,51 @@ hamming (const uint8_t *a, const uint8_t *b)
   return d;
 }
 
+static inline __attribute__((always_inline)) void
+compute_nn_distances (const uint8_t *desc_a, int na, const uint8_t *desc_b, int nb,
+                      int *d1, int *d2, int *j1, int *colmin)
+{
+  for (int j = 0; j < nb; j++)
+    colmin[j] = 1 << 30;
+  for (int i = 0; i < na; i++)
+    {
+      const uint8_t *da = desc_a + i * GM_DESC_BYTES;
+      int best1 = 1 << 30, best2 = 1 << 30, bestj = -1;
+
+      for (int j = 0; j < nb; j++)
+        {
+          int d = hamming (da, desc_b + j * GM_DESC_BYTES);
+          if (d < best1)
+            {
+              best2 = best1;
+              best1 = d;
+              bestj = j;
+            }
+          else if (d < best2)
+            {
+              best2 = d;
+            }
+          if (d < colmin[j])
+            colmin[j] = d;
+        }
+      d1[i] = best1;
+      d2[i] = best2;
+      j1[i] = bestj;
+    }
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__POPCNT__)
+__attribute__((target("popcnt")))
+static void
+compute_nn_distances_popcnt (const uint8_t *desc_a, int na, const uint8_t *desc_b, int nb,
+                             int *d1, int *d2, int *j1, int *colmin)
+{
+  compute_nn_distances (desc_a, na, desc_b, nb, d1, d2, j1, colmin);
+}
+#endif
+
 int
-gm_match (const GmFeatures *a, const GmFeatures *b)
+gm_match_threshold (const GmFeatures *a, const GmFeatures *b, int threshold)
 {
   int *qa, *qb, ng = 0, best = 0;
   float br = 1, bi = 0, btx = 0, bty = 0;
@@ -457,30 +500,12 @@ gm_match (const GmFeatures *a, const GmFeatures *b)
     int *d1 = malloc (sizeof (int) * a->n), *d2 = malloc (sizeof (int) * a->n);
     int *j1 = malloc (sizeof (int) * a->n), *colmin = malloc (sizeof (int) * b->n);
 
-    for (int j = 0; j < b->n; j++)
-      colmin[j] = 1 << 30;
-    for (int i = 0; i < a->n; i++)
-      {
-        const uint8_t *da = a->desc + i * GM_DESC_BYTES;
-        d1[i] = d2[i] = 1 << 30;
-        j1[i] = -1;
-        for (int j = 0; j < b->n; j++)
-          {
-            int d = hamming (da, b->desc + j * GM_DESC_BYTES);
-            if (d < d1[i])
-              {
-                d2[i] = d1[i];
-                d1[i] = d;
-                j1[i] = j;
-              }
-            else if (d < d2[i])
-              {
-                d2[i] = d;
-              }
-            if (d < colmin[j])
-              colmin[j] = d;
-          }
-      }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__POPCNT__)
+    if (__builtin_cpu_supports ("popcnt"))
+      compute_nn_distances_popcnt (a->desc, a->n, b->desc, b->n, d1, d2, j1, colmin);
+    else
+#endif
+      compute_nn_distances (a->desc, a->n, b->desc, b->n, d1, d2, j1, colmin);
     for (int i = 0; i < a->n; i++)
       {
         if (j1[i] < 0 || !(d1[i] < RATIO * d2[i]))
@@ -500,7 +525,7 @@ gm_match (const GmFeatures *a, const GmFeatures *b)
   }
 
   /* RANSAC of a similarity transform (rotation + scale + translation) */
-  if (ng >= 4)
+  if (ng >= 4 && (threshold <= 0 || ng >= threshold))
     for (int it = 0; it < RANSAC_ITERS; it++)
       {
         int i1, i2, inl = 0;
@@ -539,12 +564,14 @@ gm_match (const GmFeatures *a, const GmFeatures *b)
           {
             best = inl;
             br = re; bi = im; btx = tx; bty = ty;
+            if (threshold > 0 && best >= threshold)
+              break;
           }
       }
 
 #ifndef NO_REFINE
   /* refinement: least-squares similarity on the inliers, then recount (2 passes) */
-  for (int pass = 0; pass < 2 && best >= 3; pass++)
+  for (int pass = 0; pass < 2 && best >= 3 && (threshold <= 0 || best < threshold); pass++)
     {
       double sax = 0, say = 0, sbx = 0, sby = 0, sxx = 0, sre = 0, sim = 0;
       int m = 0, inl = 0;
@@ -598,6 +625,12 @@ gm_match (const GmFeatures *a, const GmFeatures *b)
   free (qa);
   free (qb);
   return best;
+}
+
+int
+gm_match (const GmFeatures *a, const GmFeatures *b)
+{
+  return gm_match_threshold (a, b, 0);
 }
 
 void
